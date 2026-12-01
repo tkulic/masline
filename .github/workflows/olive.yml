@@ -1,0 +1,72 @@
+name: olive
+
+on:
+  schedule:
+    - cron: "17 4 * 4-10 *"   # 06:17 CEST daily, April-October; check.py decides what to do
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "auto = decide by date; log / notify force one step; test-notify pings the phone"
+        type: choice
+        options: [auto, log, notify, test-notify]
+        default: auto
+      dry_run:
+        description: "Print only: no ntfy messages, no commit"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: olive
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Unit tests
+        id: tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Check rain / send verdict
+        id: check
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          MODE: ${{ inputs.mode || 'auto' }}
+          DRY_RUN: ${{ inputs.dry_run && '--dry-run' || '' }}
+        run: python check.py --mode "$MODE" $DRY_RUN
+
+      # Runs even if the check failed (e.g. stale station) so state.json is saved.
+      - name: Commit diary
+        id: commit
+        if: ${{ !cancelled() && steps.check.outcome != 'skipped' && !inputs.dry_run }}
+        env:
+          MSG: ${{ steps.check.outputs.commit_message }}
+        run: |
+          git add data
+          if git diff --cached --quiet; then
+            echo "No diary changes"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "${MSG:-rain: update}"
+          git pull --rebase
+          git push
+
+      # check.py reports its own errors; this covers failures outside it.
+      - name: Alert on test or git failure
+        if: ${{ failure() && !inputs.dry_run && (steps.tests.outcome == 'failure' || steps.commit.outcome == 'failure') }}
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          REASON: ${{ steps.tests.outcome == 'failure' && 'testovi nisu prošli' || 'spremanje dnevnika u git nije uspjelo' }}
+        run: python check.py --alert "$REASON"
